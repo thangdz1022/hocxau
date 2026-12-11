@@ -79,6 +79,8 @@ def main():
     BATCH_SIZE = 2  # ~1.76 GB VRAM với FP16 + 640px, an toàn cho GPU 4GB VRAM
     NUM_EPOCHS = 20
     LR = 0.005
+    PATIENCE = 5       # Dừng sớm nếu mAP@0.5 không tăng thêm sau 5 epoch liên tiếp
+    MIN_DELTA = 0.001  # Mức tăng tối thiểu để tính là có cải thiện
 
     train_dataset = TrafficSignDataset("data/train/images", "data/train/labels", get_train_transforms())
     val_dataset = TrafficSignDataset("data/val/images", "data/val/labels", get_val_transforms())
@@ -107,6 +109,7 @@ def main():
 
     start_epoch = 1
     best_map = 0.0
+    no_improve_epochs = 0
 
     if os.path.exists(last_ckpt_path):
         ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=True)
@@ -117,6 +120,7 @@ def main():
             scaler.load_state_dict(ckpt["scaler"])
         start_epoch = ckpt["epoch"] + 1
         best_map = ckpt.get("best_map", 0.0)
+        no_improve_epochs = ckpt.get("no_improve_epochs", 0)
         print(f"--> Tiếp tục train từ epoch {start_epoch} (best mAP@0.5 = {best_map:.4f})")
     elif os.path.exists(best_weights_path):
         model.load_state_dict(torch.load(best_weights_path, map_location=device, weights_only=True))
@@ -132,10 +136,14 @@ def main():
         map_50, map_50_95 = evaluate(model, val_loader, device)
         print(f"Loss: {train_loss:.4f} | mAP@0.5: {map_50:.4f} | mAP@0.5:0.95: {map_50_95:.4f}")
 
-        if map_50 > best_map:
+        if map_50 > best_map + MIN_DELTA:
             best_map = map_50
+            no_improve_epochs = 0
             torch.save(model.state_dict(), best_weights_path)
             print(f"--> Đã lưu model tốt nhất (mAP@0.5 = {best_map:.4f})")
+        else:
+            no_improve_epochs += 1
+            print(f"--> mAP@0.5 không cải thiện ({no_improve_epochs}/{PATIENCE} epoch)")
 
         torch.save({
             "epoch": epoch,
@@ -144,7 +152,12 @@ def main():
             "lr_scheduler": lr_scheduler.state_dict(),
             "scaler": scaler.state_dict() if scaler is not None else None,
             "best_map": best_map,
+            "no_improve_epochs": no_improve_epochs,
         }, last_ckpt_path)
+
+        if no_improve_epochs >= PATIENCE:
+            print(f"\n[Early Stopping] Dừng huấn luyện tại epoch {epoch} vì mAP@0.5 không tăng thêm sau {PATIENCE} epoch.")
+            break
 
 
 if __name__ == "__main__":

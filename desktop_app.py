@@ -1,7 +1,9 @@
 # desktop_app.py
 import os
+import csv
 import time
 import threading
+from datetime import datetime
 import cv2
 import torch
 import numpy as np
@@ -48,16 +50,37 @@ class TrafficSignDesktopApp:
         self.weights_path = tk.StringVar(value="checkpoints/best_faster_rcnn.pth")
         self.conf_threshold = tk.DoubleVar(value=0.60)
         self.skip_frames = tk.IntVar(value=2)
-        self.save_video_var = tk.BooleanVar(value=True)
+        self._conf_val = 0.60
+        self._skip_val = 2
+        self.skip_frames.trace_add("write", self._on_skip_change)
 
         self.model = None
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.is_running = False
-        self.cap = None
+        self._stream_seq = 0
         self.current_result_rgb = None
         self.current_photo = None
         self.crop_photos = []  # Giữ tham chiếu ảnh crop không bị GC xóa
         self.last_image_state = None  # Lưu kết quả thô của ảnh hiện tại để lọc lại khi kéo thanh ngưỡng
+        self.last_detections = []
+        self.last_source_name = ""
+        self.last_video_path = None
+
+        # Điều khiển phát & tua video
+        self.video_paused = False
+        self.video_ended = False
+        self.is_seeking = False
+        self.seek_target_frame = None
+        self.video_total_frames = 0
+        self.video_fps = 25.0
+        self.seek_var = tk.DoubleVar(value=0.0)
+
+        # Vùng xét (ROI) chuẩn hóa [x1, y1, x2, y2] trong [0.0, 1.0]
+        self.roi_box = None
+        self.roi_drawing_mode = False
+        self._roi_drag_start = None
+        self._roi_temp_rect_id = None
+        self._displayed_img_rect = None  # (ox, oy, nw, nh, iw, ih)
 
         self._build_ui()
         self._load_model_async()
@@ -102,13 +125,21 @@ class TrafficSignDesktopApp:
 
         # Skip frames cho video
         skip_row = ttk.Frame(left_frame)
-        skip_row.pack(fill=tk.X, pady=(0, 6))
+        skip_row.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(skip_row, text="Bước nhảy Frame (Video):").pack(side=tk.LEFT)
         ttk.Spinbox(skip_row, from_=1, to=10, textvariable=self.skip_frames, width=5).pack(side=tk.RIGHT)
 
-        ttk.Checkbutton(
-            left_frame, text="Tự động lưu video kết quả (.mp4)", variable=self.save_video_var
-        ).pack(anchor="w", pady=(0, 10))
+        ttk.Separator(left_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=6)
+
+        # Vùng xét (ROI)
+        self.lbl_roi_status = ttk.Label(left_frame, text="Vùng xét (ROI): Toàn bộ ảnh", font=("Arial", 8, "bold"), foreground="#333333")
+        self.lbl_roi_status.pack(anchor="w", pady=(0, 4))
+        roi_row = ttk.Frame(left_frame)
+        roi_row.pack(fill=tk.X, pady=(0, 8))
+        self.btn_draw_roi = ttk.Button(roi_row, text="✏️ Vẽ vùng ROI", command=self.toggle_roi_mode)
+        self.btn_draw_roi.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        self.btn_clear_roi = ttk.Button(roi_row, text="🗑️ Xóa ROI", command=self.clear_roi, state=tk.DISABLED)
+        self.btn_clear_roi.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(3, 0))
 
         ttk.Separator(left_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=6)
 
@@ -122,7 +153,11 @@ class TrafficSignDesktopApp:
         ttk.Separator(left_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=8)
 
         self.btn_save_img = ttk.Button(left_frame, text="💾 Lưu Ảnh kết quả", command=self.save_current_image, state=tk.DISABLED)
-        self.btn_save_img.pack(fill=tk.X, pady=4, ipady=3)
+        self.btn_save_img.pack(fill=tk.X, pady=3, ipady=3)
+        self.btn_save_video = ttk.Button(left_frame, text="🎬 Lưu Video kết quả", command=self.save_video_dialog, state=tk.DISABLED)
+        self.btn_save_video.pack(fill=tk.X, pady=3, ipady=3)
+        self.btn_save_csv = ttk.Button(left_frame, text="📄 Xuất kết quả (.csv)", command=self.export_csv_dialog, state=tk.DISABLED)
+        self.btn_save_csv.pack(fill=tk.X, pady=3, ipady=3)
 
         # === CỘT GIỮA: KHUNG HIỂN THỊ ===
         center_frame = ttk.LabelFrame(main_pane, text="📺 Khung hiển thị kết quả", padding=6)
@@ -135,6 +170,22 @@ class TrafficSignDesktopApp:
             fill="#aaaaaa", font=("Arial", 13), justify=tk.CENTER, anchor=tk.CENTER
         )
         self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.canvas.bind("<ButtonPress-1>", self._on_canvas_mouse_down)
+        self.canvas.bind("<B1-Motion>", self._on_canvas_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_canvas_mouse_up)
+
+        # Thanh điều khiển & tua video (kiểu YouTube)
+        video_bar = ttk.Frame(center_frame)
+        video_bar.pack(fill=tk.X, pady=(6, 0))
+        self.btn_pause = ttk.Button(video_bar, text="⏸️ Tạm dừng", width=12, command=self.toggle_pause, state=tk.DISABLED)
+        self.btn_pause.pack(side=tk.LEFT, padx=(0, 6))
+        self.seek_scale = ttk.Scale(video_bar, from_=0, to=100, variable=self.seek_var, command=self._on_seek_drag)
+        self.seek_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.seek_scale.state(["disabled"])
+        self.seek_scale.bind("<ButtonPress-1>", self._on_seek_start)
+        self.seek_scale.bind("<ButtonRelease-1>", self._on_seek_end)
+        self.lbl_video_time = ttk.Label(video_bar, text="00:00 / 00:00", font=("Arial", 9))
+        self.lbl_video_time.pack(side=tk.RIGHT)
 
         self.lbl_status_bar = ttk.Label(center_frame, text="Sẵn sàng.", relief=tk.SUNKEN, anchor="w", padding=(6, 3))
         self.lbl_status_bar.pack(fill=tk.X, pady=(6, 0))
@@ -192,6 +243,8 @@ class TrafficSignDesktopApp:
                 color = "#cc6600"
 
             model.to(self.device).eval()
+            if self.device.type == "cuda":
+                torch.backends.cudnn.benchmark = True
             self.model = model
             self.root.after(0, lambda: self.lbl_model_status.config(text=msg, foreground=color))
         except Exception as e:
@@ -206,7 +259,8 @@ class TrafficSignDesktopApp:
 
         img_tensor = torch.tensor(rgb_img, dtype=torch.float32).permute(2, 0, 1) / 255.0
         t0 = time.perf_counter()
-        with torch.no_grad():
+        use_amp = self.device.type == "cuda"
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
             outputs = self.model([img_tensor.to(self.device)])[0]
         infer_ms = (time.perf_counter() - t0) * 1000
 
@@ -219,6 +273,14 @@ class TrafficSignDesktopApp:
 
     def _filter_detections(self, rgb_img, boxes, labels, scores, thresh):
         h, w, _ = rgb_img.shape
+        roi_px = None
+        if self.roi_box is not None:
+            rx1 = int(self.roi_box[0] * w)
+            ry1 = int(self.roi_box[1] * h)
+            rx2 = int(self.roi_box[2] * w)
+            ry2 = int(self.roi_box[3] * h)
+            roi_px = (rx1, ry1, rx2, ry2)
+
         detections = []
         for box, label, score in zip(boxes, labels, scores):
             if score >= thresh:
@@ -226,6 +288,10 @@ class TrafficSignDesktopApp:
                 x1, y1 = max(0, x1), max(0, y1)
                 x2, y2 = min(w, x2), min(h, y2)
                 if x2 > x1 and y2 > y1:
+                    if roi_px is not None:
+                        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                        if not (roi_px[0] <= cx <= roi_px[2] and roi_px[1] <= cy <= roi_px[3]):
+                            continue
                     raw_code = self.classes[label] if label < len(self.classes) else f"ID_{label}"
                     cls_name = format_sign_label(raw_code)
                     detections.append({
@@ -241,8 +307,17 @@ class TrafficSignDesktopApp:
         detections = self._filter_detections(rgb_img, boxes, labels, scores, self.conf_threshold.get())
         return detections, infer_ms
 
+    def _on_skip_change(self, *_args):
+        try:
+            val = int(self.skip_frames.get())
+            if 1 <= val <= 10:
+                self._skip_val = val
+        except (tk.TclError, ValueError):
+            pass
+
     def _on_conf_change(self, val):
-        self.lbl_conf.config(text=f"Ngưỡng tin cậy: {float(val):.2f}")
+        self._conf_val = float(val)
+        self.lbl_conf.config(text=f"Ngưỡng tin cậy: {self._conf_val:.2f}")
         if not self.is_running and self.last_image_state is not None:
             self._refresh_last_image()
 
@@ -258,7 +333,105 @@ class TrafficSignDesktopApp:
         self.btn_save_img.config(state=tk.NORMAL)
 
     def draw_boxes(self, rgb_img, detections):
-        return draw_detections_pil(rgb_img, detections, palette=PALETTE)
+        annotated = draw_detections_pil(rgb_img, detections, palette=PALETTE)
+        if self.roi_box is not None:
+            h, w = annotated.shape[:2]
+            rx1 = max(0, int(self.roi_box[0] * w))
+            ry1 = max(0, int(self.roi_box[1] * h))
+            rx2 = min(w - 1, int(self.roi_box[2] * w))
+            ry2 = min(h - 1, int(self.roi_box[3] * h))
+            pil_img = Image.fromarray(annotated)
+            draw = ImageDraw.Draw(pil_img)
+            draw.rectangle([rx1, ry1, rx2, ry2], outline=(0, 190, 255), width=3)
+            font = get_unicode_font(max(16, min(26, int(min(w, h) / 32))), bold=True)
+            tag = "VÙNG XÉT (ROI)"
+            tb = draw.textbbox((0, 0), tag, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            ty1 = max(0, ry1 - th - 6)
+            draw.rectangle([rx1, ty1, rx1 + tw + 8, ty1 + th + 6], fill=(0, 150, 220))
+            draw.text((rx1 + 4 - tb[0], ty1 + 3 - tb[1]), tag, fill=(255, 255, 255), font=font)
+            annotated = np.array(pil_img)
+        return annotated
+
+    def toggle_roi_mode(self):
+        if self.current_result_rgb is None and not self.is_running:
+            messagebox.showinfo("Chưa có ảnh", "Hãy mở Ảnh hoặc Video trước rồi vẽ vùng xét (ROI).")
+            return
+        self.roi_drawing_mode = not self.roi_drawing_mode
+        if self.roi_drawing_mode:
+            self.canvas.config(cursor="crosshair")
+            self.lbl_status_bar.config(text="Kéo chuột trái trên khung ảnh để khoanh vùng xét (ROI)...")
+        else:
+            self.canvas.config(cursor="")
+            self.lbl_status_bar.config(text="Đã tắt chế độ vẽ ROI.")
+
+    def clear_roi(self):
+        self.roi_box = None
+        self.roi_drawing_mode = False
+        self.canvas.config(cursor="")
+        self.lbl_roi_status.config(text="Vùng xét (ROI): Toàn bộ ảnh")
+        self.btn_clear_roi.config(state=tk.DISABLED)
+        if not self.is_running and self.last_image_state is not None:
+            self._refresh_last_image()
+        else:
+            self.lbl_status_bar.config(text="Đã xóa vùng xét (ROI).")
+
+    def _canvas_to_norm(self, cx, cy):
+        if self._displayed_img_rect is None:
+            return None
+        ox, oy, nw, nh, _, _ = self._displayed_img_rect
+        nx = max(0.0, min(1.0, (cx - ox) / nw))
+        ny = max(0.0, min(1.0, (cy - oy) / nh))
+        return nx, ny
+
+    def _on_canvas_mouse_down(self, event):
+        if not self.roi_drawing_mode or self._displayed_img_rect is None:
+            return
+        self._roi_drag_start = (event.x, event.y)
+        if self._roi_temp_rect_id is not None:
+            self.canvas.delete(self._roi_temp_rect_id)
+        self._roi_temp_rect_id = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="#00beff", width=2, dash=(4, 4)
+        )
+
+    def _on_canvas_mouse_drag(self, event):
+        if not self.roi_drawing_mode or self._roi_drag_start is None or self._roi_temp_rect_id is None:
+            return
+        x0, y0 = self._roi_drag_start
+        self.canvas.coords(self._roi_temp_rect_id, x0, y0, event.x, event.y)
+
+    def _on_canvas_mouse_up(self, event):
+        if not self.roi_drawing_mode or self._roi_drag_start is None:
+            return
+        x0, y0 = self._roi_drag_start
+        self._roi_drag_start = None
+        if self._roi_temp_rect_id is not None:
+            self.canvas.delete(self._roi_temp_rect_id)
+            self._roi_temp_rect_id = None
+
+        p1 = self._canvas_to_norm(x0, y0)
+        p2 = self._canvas_to_norm(event.x, event.y)
+        if p1 is None or p2 is None:
+            return
+        nx1, nx2 = sorted([p1[0], p2[0]])
+        ny1, ny2 = sorted([p1[1], p2[1]])
+
+        self.roi_drawing_mode = False
+        self.canvas.config(cursor="")
+        if (nx2 - nx1) < 0.02 or (ny2 - ny1) < 0.02:
+            self.lbl_status_bar.config(text="Vùng ROI quá nhỏ, vui lòng kéo rộng hơn.")
+            return
+
+        self.roi_box = (nx1, ny1, nx2, ny2)
+        _, _, _, _, iw, ih = self._displayed_img_rect
+        self.lbl_roi_status.config(
+            text=f"ROI: ({int(nx1*iw)}, {int(ny1*ih)})→({int(nx2*iw)}, {int(ny2*ih)})"
+        )
+        self.btn_clear_roi.config(state=tk.NORMAL)
+        if not self.is_running and self.last_image_state is not None:
+            self._refresh_last_image()
+        else:
+            self.lbl_status_bar.config(text="Đã áp dụng vùng xét (ROI).")
 
     def _on_canvas_resize(self, event):
         if self.canvas_text is not None and self.current_result_rgb is None:
@@ -268,7 +441,7 @@ class TrafficSignDesktopApp:
     # ------------------------------------------
     # CẬP NHẬT GIAO DIỆN HIỂN THỊ
     # ------------------------------------------
-    def update_display(self, rgb_annotated, raw_rgb, detections, infer_ms, status_msg=""):
+    def update_display(self, rgb_annotated, raw_rgb, detections, infer_ms, status_msg="", update_crops=True):
         self.current_result_rgb = rgb_annotated
 
         # Resize ảnh vừa khít Canvas mà giữ nguyên tỷ lệ
@@ -278,12 +451,19 @@ class TrafficSignDesktopApp:
         scale = min(cw / iw, ch / ih)
         nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
 
-        pil_resized = Image.fromarray(rgb_annotated).resize((nw, nh), Image.Resampling.LANCZOS)
+        resample = Image.Resampling.BILINEAR if self.is_running else Image.Resampling.LANCZOS
+        pil_resized = Image.fromarray(rgb_annotated).resize((nw, nh), resample)
         self.current_photo = ImageTk.PhotoImage(pil_resized)
 
         self.canvas.delete("all")
         self.canvas_text = None
+        ox = (cw - nw) / 2.0
+        oy = (ch - nh) / 2.0
+        self._displayed_img_rect = (ox, oy, nw, nh, iw, ih)
         self.canvas.create_image(cw // 2, ch // 2, anchor=tk.CENTER, image=self.current_photo)
+
+        self.last_detections = detections
+        self.btn_save_csv.config(state=tk.NORMAL)
 
         # Cập nhật bảng kết quả
         fps = 1000.0 / infer_ms if infer_ms > 0 else 0
@@ -295,6 +475,9 @@ class TrafficSignDesktopApp:
             self.tree.delete(row)
         for i, d in enumerate(detections, start=1):
             self.tree.insert("", tk.END, values=(i, d["class_name"], f"{d['score']*100:.1f}%"))
+
+        if not update_crops:
+            return
 
         # Cập nhật ảnh cắt (chỉ làm khi có phát hiện để tránh giật)
         for widget in self.crop_container.winfo_children():
@@ -341,8 +524,14 @@ class TrafficSignDesktopApp:
             return
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         boxes, labels, scores, infer_ms = self._infer_raw(rgb)
-        self.last_image_state = (rgb, boxes, labels, scores, infer_ms, os.path.basename(path))
-        self.root.after(0, self._refresh_last_image)
+        filename = os.path.basename(path)
+        self.last_source_name = filename
+        self.last_image_state = (rgb, boxes, labels, scores, infer_ms, filename)
+        self.root.after(0, self._on_image_processed)
+
+    def _on_image_processed(self):
+        self._refresh_last_image()
+        self.lbl_status_bar.config(text=f"Đã xử lý xong ảnh: {self.last_source_name}")
 
     def open_video(self):
         if self.model is None:
@@ -354,10 +543,14 @@ class TrafficSignDesktopApp:
 
         self.stop_stream()
         self.last_image_state = None
+        self.last_video_path = path
         self.is_running = True
+        self._stream_seq += 1
+        stream_id = self._stream_seq
         self.btn_stop.config(state=tk.NORMAL)
         self.btn_save_img.config(state=tk.DISABLED)
-        threading.Thread(target=self._stream_worker, args=(path, False), daemon=True).start()
+        self.btn_save_video.config(state=tk.NORMAL)
+        threading.Thread(target=self._stream_worker, args=(path, False, stream_id), daemon=True).start()
 
     def open_webcam(self):
         if self.model is None:
@@ -365,70 +558,280 @@ class TrafficSignDesktopApp:
             return
         self.stop_stream()
         self.last_image_state = None
+        self.last_video_path = None
         self.is_running = True
+        self._stream_seq += 1
+        stream_id = self._stream_seq
         self.btn_stop.config(state=tk.NORMAL)
         self.btn_save_img.config(state=tk.DISABLED)
-        threading.Thread(target=self._stream_worker, args=(0, True), daemon=True).start()
+        self.btn_save_video.config(state=tk.DISABLED)
+        threading.Thread(target=self._stream_worker, args=(0, True, stream_id), daemon=True).start()
 
-    def _stream_worker(self, source, is_webcam):
-        self.cap = cv2.VideoCapture(source)
-        if not self.cap.isOpened():
+    @staticmethod
+    def _fmt_time(seconds):
+        s = max(0, int(seconds))
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def toggle_pause(self):
+        if not self.is_running:
+            return
+        if self.video_ended:
+            self.video_ended = False
+            self.video_paused = False
+            self.seek_target_frame = 0
+            self.btn_pause.config(text="⏸️ Tạm dừng")
+            self.btn_save_img.config(state=tk.DISABLED)
+            self.lbl_status_bar.config(text="Đang phát lại video...")
+            return
+        self.video_paused = not self.video_paused
+        self.btn_pause.config(text="▶️ Tiếp tục" if self.video_paused else "⏸️ Tạm dừng")
+        if self.video_paused and self.current_result_rgb is not None:
+            self.btn_save_img.config(state=tk.NORMAL)
+        else:
+            self.btn_save_img.config(state=tk.DISABLED)
+        self.lbl_status_bar.config(text="Đã tạm dừng video (có thể bấm Lưu Ảnh kết quả)." if self.video_paused else "Đang phát video...")
+
+    def _on_seek_start(self, _event):
+        if self.is_running and self.video_total_frames > 0:
+            self.is_seeking = True
+
+    def _on_seek_drag(self, val):
+        if self.is_seeking and self.video_total_frames > 0:
+            cur_s = float(val) / max(1.0, self.video_fps)
+            tot_s = self.video_total_frames / max(1.0, self.video_fps)
+            self.lbl_video_time.config(text=f"{self._fmt_time(cur_s)} / {self._fmt_time(tot_s)}")
+
+    def _on_seek_end(self, _event):
+        if self.is_running and self.video_total_frames > 0:
+            self.video_ended = False
+            self.seek_target_frame = max(0, min(self.video_total_frames - 1, int(round(self.seek_var.get()))))
+            self.is_seeking = False
+
+    def _update_seek_ui(self, frame_idx):
+        if not self.is_seeking and self.video_total_frames > 0:
+            self.seek_var.set(frame_idx)
+            cur_s = frame_idx / max(1.0, self.video_fps)
+            tot_s = self.video_total_frames / max(1.0, self.video_fps)
+            self.lbl_video_time.config(text=f"{self._fmt_time(cur_s)} / {self._fmt_time(tot_s)}")
+
+    def _stream_worker(self, source, is_webcam, stream_id):
+        cap = cv2.VideoCapture(source)
+        if not cap.isOpened():
             self.root.after(0, lambda: messagebox.showerror("Lỗi", "Không thể mở Video/Webcam!"))
             self.root.after(0, self.stop_stream)
             return
 
-        out_writer = None
-        out_path = "ket_qua_video.mp4"
-        if not is_webcam and self.save_video_var.get():
-            fps = self.cap.get(cv2.CAP_PROP_FPS) or 25.0
-            w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            skip = max(1, self.skip_frames.get())
-            out_writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps / skip, (w, h))
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_webcam else 0
+            self.video_fps = fps
+            self.video_total_frames = total_frames
+            self.video_paused = False
+            self.video_ended = False
+            self.seek_target_frame = None
+            self.last_source_name = "Webcam" if is_webcam else os.path.basename(str(source))
 
-        total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_webcam else 0
-        frame_idx = 0
+            if not is_webcam and total_frames > 0:
+                def _init_bar():
+                    self.seek_scale.configure(to=max(1, total_frames - 1))
+                    self.seek_scale.state(["!disabled"])
+                    self.seek_var.set(0)
+                    self.btn_pause.config(text="⏸️ Tạm dừng", state=tk.NORMAL)
+                    self.lbl_video_time.config(text=f"00:00 / {self._fmt_time(total_frames / max(1.0, fps))}")
+                self.root.after(0, _init_bar)
 
-        while self.is_running and self.cap.isOpened():
-            ret, frame = self.cap.read()
-            if not ret:
-                break
+            frame_idx = 0
+            last_raw = None
 
-            skip = 1 if is_webcam else max(1, self.skip_frames.get())
-            if frame_idx % skip == 0:
+            while self.is_running and stream_id == self._stream_seq and cap.isOpened():
+                if self.seek_target_frame is not None:
+                    target = self.seek_target_frame
+                    self.seek_target_frame = None
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+                    frame_idx = target
+                    last_raw = None
+                elif self.video_paused:
+                    time.sleep(0.05)
+                    continue
+
+                t_loop = time.perf_counter()
+                ret, frame = cap.read()
+                if not ret:
+                    if is_webcam:
+                        break
+                    self.video_paused = True
+                    self.video_ended = True
+                    def _on_video_end():
+                        self.btn_pause.config(text="▶️ Phát lại")
+                        if self.current_result_rgb is not None:
+                            self.btn_save_img.config(state=tk.NORMAL)
+                        self.lbl_status_bar.config(text="Đã phát hết video (kéo thanh tua để xem lại hoặc bấm Phát lại).")
+                    self.root.after(0, _on_video_end)
+                    time.sleep(0.05)
+                    continue
+
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                detections, infer_ms = self.predict_frame(rgb)
-                annotated = self.draw_boxes(rgb, detections)
+                skip = 1 if is_webcam else max(1, self._skip_val)
+                need_infer = (last_raw is None) or (frame_idx % skip == 0)
 
-                if out_writer is not None:
-                    out_writer.write(cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
+                if need_infer:
+                    boxes, labels, scores, infer_ms = self._infer_raw(rgb)
+                    last_raw = (boxes, labels, scores, infer_ms)
+                    update_crops = True
+                else:
+                    boxes, labels, scores, infer_ms = last_raw
+                    update_crops = False
+
+                detections = self._filter_detections(rgb, boxes, labels, scores, self._conf_val)
+                annotated = self.draw_boxes(rgb, detections)
 
                 status = (
                     f"Webcam trực tiếp | Frame {frame_idx}"
                     if is_webcam else f"Đang phát Video: Frame {frame_idx}/{total_frames}"
                 )
-                self.root.after(0, self.update_display, annotated, rgb, detections, infer_ms, status)
+                if self.is_running and stream_id == self._stream_seq:
+                    self.root.after(0, self.update_display, annotated, rgb, detections, infer_ms, status, update_crops)
+                    if not is_webcam and total_frames > 0:
+                        self.root.after(0, self._update_seek_ui, frame_idx)
 
-            frame_idx += 1
+                frame_idx += 1
+                if not is_webcam:
+                    elapsed = time.perf_counter() - t_loop
+                    target_dt = 1.0 / max(1.0, fps)
+                    if elapsed < target_dt:
+                        time.sleep(target_dt - elapsed)
+                    else:
+                        time.sleep(0.001)
+        finally:
+            cap.release()
 
-        if out_writer is not None:
-            out_writer.release()
-            self.root.after(0, lambda: messagebox.showinfo("Hoàn thành", f"Đã lưu video kết quả tại:\n{os.path.abspath(out_path)}"))
-
-        self.root.after(0, self.stop_stream)
+        if stream_id == self._stream_seq:
+            self.root.after(0, self.stop_stream)
 
     def stop_stream(self):
         self.is_running = False
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
+        self._stream_seq += 1
+        self.video_paused = False
+        self.is_seeking = False
         self.btn_stop.config(state=tk.DISABLED)
+        self.btn_pause.config(text="⏸️ Tạm dừng", state=tk.DISABLED)
+        self.seek_scale.state(["disabled"])
+        if self.current_result_rgb is not None:
+            self.btn_save_img.config(state=tk.NORMAL)
         self.lbl_status_bar.config(text="Đã dừng phát.")
+
+    def save_video_dialog(self):
+        if not self.last_video_path or not os.path.exists(self.last_video_path):
+            messagebox.showinfo("Chưa có video", "Hãy chọn Video để nhận dạng trước rồi bấm Lưu Video kết quả.")
+            return
+        base_name = os.path.splitext(os.path.basename(self.last_video_path))[0]
+        save_path = filedialog.asksaveasfilename(
+            title="Chọn nơi lưu video kết quả",
+            initialdir=os.path.dirname(self.last_video_path),
+            initialfile=f"{base_name}_ket_qua.mp4",
+            defaultextension=".mp4",
+            filetypes=[("MP4 Video", "*.mp4"), ("AVI Video", "*.avi")]
+        )
+        if not save_path:
+            return
+        self.stop_stream()
+        self.btn_save_video.config(state=tk.DISABLED)
+        self.lbl_status_bar.config(text="Đang xuất video kết quả, vui lòng chờ...")
+        threading.Thread(
+            target=self._export_video_worker, args=(self.last_video_path, save_path), daemon=True
+        ).start()
+
+    def _export_video_worker(self, src_path, out_path):
+        cap = cv2.VideoCapture(src_path)
+        if not cap.isOpened():
+            self.root.after(0, lambda: [
+                messagebox.showerror("Lỗi", "Không thể đọc lại video nguồn!"),
+                self.btn_save_video.config(state=tk.NORMAL)
+            ])
+            return
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fourcc = cv2.VideoWriter_fourcc(*("XVID" if out_path.lower().endswith(".avi") else "mp4v"))
+        writer = cv2.VideoWriter(out_path, fourcc, fps, (w, h))
+
+        skip = max(1, self._skip_val)
+        thresh = self._conf_val
+        frame_idx = 0
+        last_raw = None
+
+        try:
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                if last_raw is None or frame_idx % skip == 0:
+                    last_raw = self._infer_raw(rgb)
+                boxes, labels, scores, _ = last_raw
+                detections = self._filter_detections(rgb, boxes, labels, scores, thresh)
+                annotated = self.draw_boxes(rgb, detections)
+                writer.write(cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
+
+                frame_idx += 1
+                if frame_idx % 10 == 0 or frame_idx == total_frames:
+                    self.root.after(
+                        0, lambda i=frame_idx, tot=total_frames: self.lbl_status_bar.config(
+                            text=f"Đang lưu video kết quả: {i}/{tot} frames..."
+                        )
+                    )
+        finally:
+            cap.release()
+            writer.release()
+
+        self.root.after(0, lambda: [
+            self.btn_save_video.config(state=tk.NORMAL),
+            self.lbl_status_bar.config(text=f"Đã lưu video kết quả tại: {out_path}"),
+            messagebox.showinfo("Hoàn thành", f"Đã lưu video kết quả tại:\n{os.path.abspath(out_path)}")
+        ])
+
+    def save_detections_to_csv(self, detections, source_name, csv_path="outputs/ket_qua_nhan_dang.csv", append=True):
+        os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+        write_header = (not append) or (not os.path.exists(csv_path)) or os.path.getsize(csv_path) == 0
+        mode = "a" if append else "w"
+        roi_str = (
+            f"({self.roi_box[0]:.3f},{self.roi_box[1]:.3f},{self.roi_box[2]:.3f},{self.roi_box[3]:.3f})"
+            if self.roi_box is not None else "Toan bo anh"
+        )
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(csv_path, mode, newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(["Thoi_gian", "Nguon", "STT", "Loai_bien_bao", "Do_tin_cay_%", "Toa_do_box", "Vung_ROI"])
+            if detections:
+                for i, d in enumerate(detections, start=1):
+                    writer.writerow([now_str, source_name, i, d["class_name"], f"{d['score']*100:.2f}", str(d["box"]), roi_str])
+            else:
+                writer.writerow([now_str, source_name, 0, "Khong phat hien", "0.00", "", roi_str])
+        return csv_path
+
+    def export_csv_dialog(self):
+        if self.current_result_rgb is None:
+            return
+        save_path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile="ket_qua_nhan_dang.csv",
+            filetypes=[("CSV File", "*.csv")]
+        )
+        if save_path:
+            src_name = self.last_source_name or "Stream_Frame"
+            self.save_detections_to_csv(self.last_detections, src_name, csv_path=save_path, append=False)
+            messagebox.showinfo("Đã xuất CSV", f"Đã lưu bảng kết quả nhận dạng tại:\n{save_path}")
 
     def save_current_image(self):
         if self.current_result_rgb is None:
             return
+        base_src = os.path.splitext(self.last_source_name)[0] if self.last_source_name else "frame"
         save_path = filedialog.asksaveasfilename(
+            title="Chọn nơi lưu ảnh kết quả",
+            initialfile=f"ket_qua_{base_src}.png",
             defaultextension=".png",
             filetypes=[("PNG Image", "*.png"), ("JPEG Image", "*.jpg")]
         )

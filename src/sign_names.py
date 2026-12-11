@@ -81,13 +81,24 @@ def format_sign_label(code, include_code=True):
     return f"{code} - {vi_name}" if include_code else vi_name
 
 
-def get_unicode_font(size=16):
+def get_unicode_font(size=16, bold=False):
     """Chọn font hệ thống hỗ trợ đầy đủ tiếng Việt có dấu cho Pillow."""
-    font_candidates = [
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
+    font_candidates = (
+        [
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+        if bold
+        else [
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    )
     for path in font_candidates:
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
@@ -170,9 +181,9 @@ def draw_detections_pil(rgb_image, detections, palette=None, fixed_color=None):
     draw = ImageDraw.Draw(pil_img)
     img_h, img_w = rgb_image.shape[:2]
 
-    font_size = max(11, min(18, int(min(img_w, img_h) / 48)))
-    box_width = max(2, min(4, int(min(img_w, img_h) / 250)))
-    font = get_unicode_font(font_size)
+    font_size = max(18, min(32, int(min(img_w, img_h) / 28)))
+    box_width = max(3, min(5, int(min(img_w, img_h) / 200)))
+    font = get_unicode_font(font_size, bold=True)
 
     det_boxes = [det["box"] for det in detections]
 

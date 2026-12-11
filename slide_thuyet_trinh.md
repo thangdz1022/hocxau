@@ -21,7 +21,8 @@
 
 ## CHƯƠNG 1: GIỚI THIỆU BÀI TOÁN & DỮ LIỆU
 
-### Slide 2: Mục đích & Đặt vấn đề
+### Slide 2: Mục đích, Đặt vấn đề & Mô hình sử dụng
+* **Mô hình sử dụng:** **Faster R-CNN** (`fasterrcnn_resnet50_fpn_v2` — thuộc họ mạng CNNs R-CNN 2 giai đoạn với backbone CNN **ResNet-50 + FPN v2**).
 * **Mục đích nghiên cứu:**
   * Phát hiện chính xác tọa độ các biển báo xuất hiện trong ảnh/video thực tế.
   * Phân loại đúng mã biển báo theo quy chuẩn **QCVN 41:2019/BGTVT** và hiển thị tên tiếng Việt trực quan cho người dùng.
@@ -52,16 +53,26 @@
 
 ---
 
-## CHƯƠNG 2: PHƯƠNG PHÁP NGHIÊN CỨU — MÔ HÌNH CNNs R-CNN (FASTER R-CNN)
+## CHƯƠNG 2: PHƯƠNG PHÁP GIẢI QUYẾT VẤN ĐỀ — PHÁT HIỆN VÀ NHẬN DẠNG BIỂN BÁO GIAO THÔNG SỬ DỤNG MÔ HÌNH MẠNG CNNs R-CNN
 
-### Slide 4: Tổng quan phương pháp Faster R-CNN
+### Slide 4: Tổng quan phương pháp Faster R-CNN & So sánh với YOLOv8 (YOLO)
 * **Tên phương pháp:** **Faster R-CNN** (`fasterrcnn_resnet50_fpn_v2`) — thế hệ hoàn chỉnh nhất thuộc họ **CNNs R-CNN (Region-based Convolutional Neural Networks)**.
 * **Cơ chế hoạt động 2 giai đoạn (Two-Stage Detector):**
   1. **Giai đoạn 1:** Mạng CNN trích xuất đặc trưng (**ResNet-50 + FPN v2**) kết hợp **RPN (Region Proposal Network)** sinh ra các vùng đề xuất (proposals) có khả năng chứa biển báo.
   2. **Giai đoạn 2:** **RoI Align** trích xuất đặc trưng chuẩn xác từ từng vùng đề xuất rồi đưa qua **Fast R-CNN Predictor** để phân loại vào **57 lớp** và tinh chỉnh lại tọa độ khung bao.
 * **Lý do chọn Faster R-CNN:** Độ chính xác cao với vật thể kích thước nhỏ (nhờ cấu trúc kim tự tháp đặc trưng **FPN** đa tỷ lệ), phù hợp bài toán nhận dạng biển báo từ xa.
 
-> **[Hình minh họa cần chèn]:** Sơ đồ kiến trúc tổng quan 2 giai đoạn của Faster R-CNN (Input → Backbone CNN → RPN → RoI Align → Classification & BBox Regression).
+* **So sánh Faster R-CNN với YOLOv8 (YOLO):**
+  * **YOLOv8 có phát hiện đối tượng không?** → **Có**, cả Faster R-CNN và YOLOv8 đều là mô hình **Object Detection** (vừa định vị bounding box, vừa phân loại lớp).
+  * **Điểm khác nhau cốt lõi:**
+
+| Tiêu chí | Faster R-CNN (CNNs R-CNN) | YOLOv8 (YOLO) |
+| :--- | :--- | :--- |
+| **Kiến trúc** | **2 giai đoạn** (`RPN` đề xuất vùng → `RoI Align` phân loại) | **1 giai đoạn** (Anchor-free, dự đoán trực tiếp trong 1 lần quét) |
+| **Độ chính xác biển nhỏ** | Rất cao nhờ FPN v2 + RoI Align | Nhanh nhưng dễ sót biển rất nhỏ ở xa hơn |
+| **Tốc độ (FPS)** | Chậm hơn (~8,9 FPS trên GPU 4 GB với FP16 AMP) | Rất nhanh (Real-time 30–60+ FPS) |
+
+> **[Hình minh họa cần chèn]:** Sơ đồ kiến trúc tổng quan 2 giai đoạn của Faster R-CNN và bảng so sánh với kiến trúc 1 giai đoạn của YOLOv8.
 
 ---
 
@@ -129,7 +140,7 @@ flowchart LR
   * `src/dataset.py` & `src/model_rcnn.py`: nạp dữ liệu YOLO và khởi tạo mô hình Faster R-CNN 57 lớp.
   * `src/sign_names.py`: bảng ánh xạ 56 biển báo tiếng Việt & vẽ khung chống đè chữ.
   * `train_rcnn.py`: huấn luyện GPU với Mixed Precision FP16 và lưu checkpoint tự động.
-  * `desktop_app.py` (**Tkinter**): ứng dụng Desktop nhận dạng Ảnh, Video, Webcam, lọc ngưỡng tức thì và hiển thị bảng chi tiết / ảnh cắt từng biển báo.
+  * `desktop_app.py` (**Tkinter**): ứng dụng Desktop nhận dạng Ảnh, Video, Webcam, lọc ngưỡng tức thì, **vẽ vùng xét (ROI)**, **thanh tua video kiểu YouTube** (`Tạm dừng / Phát lại`), **lưu ảnh frame đang dừng** và chủ động **lưu Video (`.mp4/.avi`) / xuất bảng (`.csv`)**.
 
 > **[Hình minh họa cần chèn]:** Sơ đồ cấu trúc thư mục dự án hoặc ảnh chụp màn hình giao diện `desktop_app.py`.
 
@@ -146,6 +157,7 @@ flowchart LR
 | `Optimizer` | `SGD` | `lr = 0.005`, `momentum = 0.9`, `weight_decay = 0.0005` |
 | `LR Scheduler` | `StepLR` | `step_size = 7`, `gamma = 0.1` |
 | `Precision` | `FP16 AMP` | `torch.amp.autocast("cuda")` + `GradScaler` |
+| `NUM_EPOCHS` & `Early Stopping` | `20` epoch (`PATIENCE = 5`) | Tự dừng sớm nếu `mAP@0.5` không tăng (`MIN_DELTA = 0.001`) qua 5 epoch |
 | `DataLoader` | `num_workers = 2` | Bật `pin_memory=True`, `persistent_workers=True` |
 
 * **Hiệu quả tối ưu tốc độ trên GPU RTX 3050 Ti:**
@@ -177,7 +189,7 @@ flowchart LR
   * **`mAP@0.5:0.95 = 0.8030` (80.30%)**
 * **Chạy thử nghiệm trên ứng dụng Desktop (`desktop_app.py`):**
   * Ảnh đường phố thực tế (`data/test/images`): nhận dạng chính xác các biển như `P-102`, `P-106a`, `P-127`, `P-130`, `P-131a`, `R-302a`, `W-245a`... với độ tin cậy **`99% – 100%`**.
-  * Tốc độ suy luận trên GPU RTX 3050 Ti đạt khoảng **`~389 ms/ảnh` (~2.6 FPS)** (tùy độ phân giải ảnh), hỗ trợ kéo thanh **Ngưỡng tin cậy** cập nhật trực tiếp ảnh hiện tại ngay lập tức.
+  * Tốc độ suy luận với **FP16 AMP** trên GPU RTX 3050 Ti đạt **`~113,0 ms/ảnh` (`~8,9 FPS`)** (nhanh hơn ~3,4 lần so với FP32), kết hợp cơ chế **giữ khung kết quả (Frame Carry-over)** giúp phát video mượt mà, nhãn tiếng Việt in đậm cỡ lớn (`22–32px`), hỗ trợ kéo thanh **Ngưỡng tin cậy**, **tua video**, **khoanh vùng xét (ROI)** và **lưu kết quả ra Ảnh (kể cả frame đang dừng), Video và CSV**.
 
 > **[Hình minh họa cần chèn]:** Ảnh chụp màn hình `desktop_app.py` đã nhận dạng thành công 4 biển báo (`#1 P-130`, `#2/#3/#4 P-127`) kèm bảng chi tiết và ảnh cắt crop bên phải.
 
