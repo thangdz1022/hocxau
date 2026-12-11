@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Model weights (>100MB GitHub limit) & checkpoints
+checkpoints/
+*.pth
+*.pt
+
+# Dataset images & labels (9,635 images; keep data/classes.txt)
+data/train/
+data/val/
+data/test/
+
+# Generated outputs & temporary files
+result.jpg
+ket_qua_video.mp4
+*.mp4
+Bao_cao_Faster_RCNN_Bien_bao_Giao_thong.docx
+Bao_cao_Faster_RCNN_Bien_bao_Giao_thong_v2.docx
+Bao_cao_Faster_RCNN_Bien_bao_Giao_thong_v3.docx
+~$*.docx
