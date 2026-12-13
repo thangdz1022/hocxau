@@ -55,24 +55,14 @@
 
 ## CHƯƠNG 2: PHƯƠNG PHÁP GIẢI QUYẾT VẤN ĐỀ — PHÁT HIỆN VÀ NHẬN DẠNG BIỂN BÁO GIAO THÔNG SỬ DỤNG MÔ HÌNH MẠNG CNNs R-CNN
 
-### Slide 4: Tổng quan phương pháp Faster R-CNN & So sánh với YOLOv8 (YOLO)
+### Slide 4: Tổng quan phương pháp Faster R-CNN
 * **Tên phương pháp:** **Faster R-CNN** (`fasterrcnn_resnet50_fpn_v2`) — thế hệ hoàn chỉnh nhất thuộc họ **CNNs R-CNN (Region-based Convolutional Neural Networks)**.
 * **Cơ chế hoạt động 2 giai đoạn (Two-Stage Detector):**
   1. **Giai đoạn 1:** Mạng CNN trích xuất đặc trưng (**ResNet-50 + FPN v2**) kết hợp **RPN (Region Proposal Network)** sinh ra các vùng đề xuất (proposals) có khả năng chứa biển báo.
   2. **Giai đoạn 2:** **RoI Align** trích xuất đặc trưng chuẩn xác từ từng vùng đề xuất rồi đưa qua **Fast R-CNN Predictor** để phân loại vào **57 lớp** và tinh chỉnh lại tọa độ khung bao.
 * **Lý do chọn Faster R-CNN:** Độ chính xác cao với vật thể kích thước nhỏ (nhờ cấu trúc kim tự tháp đặc trưng **FPN** đa tỷ lệ), phù hợp bài toán nhận dạng biển báo từ xa.
 
-* **So sánh Faster R-CNN với YOLOv8 (YOLO):**
-  * **YOLOv8 có phát hiện đối tượng không?** → **Có**, cả Faster R-CNN và YOLOv8 đều là mô hình **Object Detection** (vừa định vị bounding box, vừa phân loại lớp).
-  * **Điểm khác nhau cốt lõi:**
-
-| Tiêu chí | Faster R-CNN (CNNs R-CNN) | YOLOv8 (YOLO) |
-| :--- | :--- | :--- |
-| **Kiến trúc** | **2 giai đoạn** (`RPN` đề xuất vùng → `RoI Align` phân loại) | **1 giai đoạn** (Anchor-free, dự đoán trực tiếp trong 1 lần quét) |
-| **Độ chính xác biển nhỏ** | Rất cao nhờ FPN v2 + RoI Align | Nhanh nhưng dễ sót biển rất nhỏ ở xa hơn |
-| **Tốc độ (FPS)** | Chậm hơn (~8,9 FPS trên GPU 4 GB với FP16 AMP) | Rất nhanh (Real-time 30–60+ FPS) |
-
-> **[Hình minh họa cần chèn]:** Sơ đồ kiến trúc tổng quan 2 giai đoạn của Faster R-CNN và bảng so sánh với kiến trúc 1 giai đoạn của YOLOv8.
+> **[Hình minh họa cần chèn]:** Sơ đồ kiến trúc tổng quan 2 giai đoạn của Faster R-CNN (Input → Backbone CNN → RPN → RoI Align → Classification & BBox Regression).
 
 ---
 
@@ -201,7 +191,7 @@ flowchart LR
   * Nhờ FPN đa tỷ lệ và cơ chế 2 giai đoạn, mô hình bắt tốt **các biển báo kích thước nhỏ** gắn trên giá long môn hoặc ở khoảng cách xa.
   * Tận dụng tốt **Transfer Learning** từ trọng số pretrained COCO.
 * **Hạn chế còn tồn tại:**
-  * **Tốc độ suy luận:** Khoảng ~2.6 FPS trên GPU laptop, phù hợp xử lý ảnh, video offline (kèm skip frame) hơn là hệ thống nhúng thời gian thực tốc độ cao (30–60 FPS) như YOLO.
+  * **Tốc độ suy luận:** Đạt `~113,0 ms/ảnh` (`~8,9 FPS`) trên GPU laptop 4 GB (với FP16 AMP), phù hợp xử lý ảnh và video (kèm Frame Carry-over) hơn là hệ thống nhúng tốc độ cao (30–60+ FPS).
   * **Nhạy cảm với mất cân bằng dữ liệu:** Các lớp có quá ít mẫu trong tập train (`W-235`: 4 mẫu, `P-245a`: 4 mẫu, `W-219`: 5 mẫu) cho điểm tin cậy thấp và dễ nhầm sang biển tam giác vàng khác.
   * **Phụ thuộc tỷ lệ ảnh (Scale):** Tập train toàn ảnh đường phố (biển nhỏ), nên nếu đưa ảnh chụp quá cận cảnh (1 biển chiếm ~70% khung hình), độ tin cậy bị giảm.
 
@@ -219,6 +209,6 @@ flowchart LR
 * **Hướng phát triển:**
   * Thu thập và tăng cường thêm dữ liệu cho các lớp biển báo hiếm (`< 30` mẫu) và đa dạng hóa góc chụp cận cảnh.
   * Tích hợp thêm mô-đun **OCR** để đọc các trị số trên biển tốc độ, trọng tải, chiều cao thay vì phải tách quá nhiều lớp riêng.
-  * Thử nghiệm nén mô hình (ONNX / TensorRT) hoặc đối chiếu với mô hình 1 giai đoạn (YOLO / RT-DETR) để tăng FPS cho video thời gian thực.
+  * Thử nghiệm nén mô hình (ONNX / TensorRT) để tăng FPS cho video thời gian thực.
 
 > **[Hình minh họa cần chèn]:** Slide cảm ơn ("Cảm ơn thầy/cô và các bạn đã lắng nghe!") kèm ảnh giao diện app đang hoạt động.

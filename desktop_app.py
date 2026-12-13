@@ -62,6 +62,7 @@ class TrafficSignDesktopApp:
         self.current_photo = None
         self.crop_photos = []  # Giữ tham chiếu ảnh crop không bị GC xóa
         self.last_image_state = None  # Lưu kết quả thô của ảnh hiện tại để lọc lại khi kéo thanh ngưỡng
+        self.last_video_frame_state = None  # Lưu frame video hiện tại để lọc lại khi đang tạm dừng
         self.last_detections = []
         self.last_source_name = ""
         self.last_video_path = None
@@ -320,6 +321,14 @@ class TrafficSignDesktopApp:
         self.lbl_conf.config(text=f"Ngưỡng tin cậy: {self._conf_val:.2f}")
         if not self.is_running and self.last_image_state is not None:
             self._refresh_last_image()
+        elif self.is_running and self.video_paused and self.last_video_frame_state is not None:
+            self._refresh_paused_video_frame()
+
+    def _refresh_paused_video_frame(self):
+        rgb, boxes, labels, scores, infer_ms, status = self.last_video_frame_state
+        detections = self._filter_detections(rgb, boxes, labels, scores, self._conf_val)
+        annotated = self.draw_boxes(rgb, detections)
+        self.update_display(annotated, rgb, detections, infer_ms, status, update_crops=True)
 
     def _refresh_last_image(self):
         rgb, boxes, labels, scores, infer_ms, filename = self.last_image_state
@@ -373,6 +382,8 @@ class TrafficSignDesktopApp:
         self.btn_clear_roi.config(state=tk.DISABLED)
         if not self.is_running and self.last_image_state is not None:
             self._refresh_last_image()
+        elif self.is_running and self.video_paused and self.last_video_frame_state is not None:
+            self._refresh_paused_video_frame()
         else:
             self.lbl_status_bar.config(text="Đã xóa vùng xét (ROI).")
 
@@ -430,6 +441,8 @@ class TrafficSignDesktopApp:
         self.btn_clear_roi.config(state=tk.NORMAL)
         if not self.is_running and self.last_image_state is not None:
             self._refresh_last_image()
+        elif self.is_running and self.video_paused and self.last_video_frame_state is not None:
+            self._refresh_paused_video_frame()
         else:
             self.lbl_status_bar.config(text="Đã áp dụng vùng xét (ROI).")
 
@@ -690,6 +703,7 @@ class TrafficSignDesktopApp:
                     if is_webcam else f"Đang phát Video: Frame {frame_idx}/{total_frames}"
                 )
                 if self.is_running and stream_id == self._stream_seq:
+                    self.last_video_frame_state = (rgb, boxes, labels, scores, infer_ms, status)
                     self.root.after(0, self.update_display, annotated, rgb, detections, infer_ms, status, update_crops)
                     if not is_webcam and total_frames > 0:
                         self.root.after(0, self._update_seek_ui, frame_idx)
